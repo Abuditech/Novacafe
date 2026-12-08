@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
@@ -1476,7 +1476,7 @@
 
     const state = {
       lang: readLS("nc_lang_v6", "en"),
-      theme: readLS("nc_theme_v6", "light"),
+      theme: readLS("nc_theme_v7", "dark"),
       tab: "home",
       cat: "all",
       search: "",
@@ -1568,7 +1568,7 @@
 
     function toggleTheme() {
       state.theme = state.theme === "dark" ? "light" : "dark";
-      writeLS("nc_theme_v6", state.theme);
+      writeLS("nc_theme_v7", state.theme);
       applyBrandTheme();
       if (state.tab === "profile") renderProfile();
     }
