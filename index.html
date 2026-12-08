@@ -1098,6 +1098,9 @@
       .products-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
     }
   </style>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
 </head>
 <body>
 
@@ -1492,6 +1495,98 @@
       paymentScreenshot: null,
       paymentPreviewUrl: null
     };
+
+    // =========================================================================
+    // FIREBASE REALTIME DATABASE & AUTHENTICATION (LIVE SYNC)
+    // =========================================================================
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyBp8QGm2JMvxczLKHuxEQACvuenMG2YULw",
+      authDomain: "nova-cafe-4741a.firebaseapp.com",
+      databaseURL: "https://nova-cafe-4741a-default-rtdb.firebaseio.com",
+      projectId: "nova-cafe-4741a",
+      storageBucket: "nova-cafe-4741a.firebasestorage.app",
+      messagingSenderId: "642358494687",
+      appId: "1:642358494687:web:2dde43f30ef16aff34b06a"
+    };
+
+    let fbApp = null, fbAuth = null, fbDb = null;
+    try {
+      if (typeof firebase !== "undefined") {
+        fbApp = firebase.initializeApp(FIREBASE_CONFIG);
+        fbAuth = firebase.auth();
+        fbDb = firebase.database();
+      }
+    } catch (e) { console.warn("Firebase init error:", e); }
+
+    function fbSyncWrite(path, data) {
+      if (!fbDb) return Promise.resolve();
+      return fbDb.ref(path).set(data).catch(err => {
+        console.warn("Firebase write error:", err);
+        showToast("Cloud sync error: " + (err.message || "Check login/rules"));
+      });
+    }
+
+    function initFirebaseListeners() {
+      if (!fbDb) return;
+
+      fbDb.ref("store/config").on("value", snap => {
+        const val = snap.val();
+        if (val && typeof val === "object") {
+          CONFIG = Object.assign({}, DEFAULT_CONFIG, val);
+          writeLS("nc_config_v6", CONFIG);
+          applyBrandTheme();
+          updateTexts();
+          if (state.tab === "profile") renderProfile();
+        }
+      });
+
+      fbDb.ref("store/banners").on("value", snap => {
+        const val = snap.val();
+        if (Array.isArray(val) && val.length) {
+          BANNERS = val;
+          writeLS("nc_banners_v6", BANNERS);
+          renderCarousel();
+        }
+      });
+
+      fbDb.ref("store/categories").on("value", snap => {
+        const val = snap.val();
+        if (Array.isArray(val) && val.length) {
+          CATEGORIES = val;
+          writeLS("nc_cats_v6", CATEGORIES);
+          renderCategories();
+        }
+      });
+
+      fbDb.ref("store/products").on("value", snap => {
+        const val = snap.val();
+        if (Array.isArray(val) && val.length) {
+          PRODUCTS = val;
+          writeLS("nc_prods_v6", PRODUCTS);
+          renderProducts();
+        }
+      });
+
+      fbDb.ref("orders").on("value", snap => {
+        const val = snap.val();
+        if (val && typeof val === "object") {
+          const list = Object.values(val).filter(Boolean).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          state.orders = list;
+          writeLS("nc_orders_v6", state.orders);
+          updateBadges();
+          if (state.tab === "orders") renderOrders();
+          if (state.tab === "status") checkOrderStatus();
+        }
+      });
+
+      if (fbAuth) {
+        fbAuth.onAuthStateChanged(user => {
+          state.ownerUnlocked = !!user;
+          document.getElementById("owner-toolbar").classList.toggle("show", state.ownerUnlocked);
+          renderAll();
+        });
+      }
+    }
 
     (function detectUrlParams() {
       try {
@@ -2106,6 +2201,7 @@
         deliveryFee: delFee,
         total: total,
         status: "pending",
+        createdAt: Date.now(),
         time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         date: new Date().toLocaleDateString()
       };
@@ -2131,6 +2227,7 @@
       state.orders.unshift(orderObj);
       state.cart = [];
       writeLS("nc_orders_v6", state.orders);
+      fbSyncWrite("orders/" + orderId, orderObj);
       writeLS("nc_cart_v6", state.cart);
       updateBadges();
       showToast(t("orderSuccess") + orderId);
@@ -2285,29 +2382,92 @@
     // =========================================================================
     // OWNER MODE: BANNER / CATEGORY / PRODUCT EDITORS + 20 QR CODES + EDIT ALL
     // =========================================================================
+    const MAX_LOGIN_ATTEMPTS = 5;
+    const LOCKOUT_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+    function getLoginSecurity() {
+      const sec = readLS("nc_login_sec_v1", { attempts: 0, lockUntil: 0 });
+      if (sec.lockUntil && Date.now() >= sec.lockUntil) {
+        sec.attempts = 0;
+        sec.lockUntil = 0;
+        writeLS("nc_login_sec_v1", sec);
+      }
+      return sec;
+    }
+
+    function formatLockRemaining(ms) {
+      const totalMins = Math.max(1, Math.ceil(ms / 60000));
+      const hrs = Math.floor(totalMins / 60);
+      const mins = totalMins % 60;
+      return hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
+    }
+
     function promptOwnerUnlock() {
       if (state.ownerUnlocked) { openEditAllModal(); return; }
-      openAppModal("🔐 Owner Login", `
-        <p style="font-size:12.5px;color:var(--text-secondary);margin-bottom:10px;">Enter Owner PIN (Demo PIN: <strong>${esc(CONFIG.ownerPin || "1234")}</strong>)</p>
-        <input id="owner-pin-inp" type="password" inputmode="numeric" class="form-input" style="text-align:center;font-size:18px;letter-spacing:6px;margin-bottom:12px;" placeholder="••••" />
-        <button type="button" class="btn-accent full" onclick="verifyOwnerPin()">Unlock Owner Mode</button>
+      const sec = getLoginSecurity();
+      if (sec.lockUntil && Date.now() < sec.lockUntil) {
+        const rem = formatLockRemaining(sec.lockUntil - Date.now());
+        openAppModal("🚫 Access Temporarily Locked", `
+          <div class="white-card" style="text-align:center;border-color:var(--danger);">
+            <div style="font-size:32px;margin-bottom:8px;">🔒</div>
+            <strong style="font-size:15px;color:var(--danger);">Too Many Failed Attempts</strong>
+            <p style="font-size:12.5px;color:var(--text-secondary);margin-top:8px;line-height:1.5;">
+              Login is locked for 24 hours due to 5 failed attempts.<br/>
+              Try again in: <strong>${rem}</strong>
+            </p>
+          </div>
+        `);
+        return;
+      }
+      const left = MAX_LOGIN_ATTEMPTS - (sec.attempts || 0);
+      openAppModal("🔐 Owner Login (Firebase Auth)", `
+        <p style="font-size:12px;color:var(--text-secondary);margin-bottom:12px;">Sign in with your Firebase Owner Email &amp; Password to edit menu, banners, and live orders.</p>
+        ${sec.attempts > 0 ? `<div style="font-size:11.5px;color:var(--danger);font-weight:800;margin-bottom:10px;">⚠️ Warning: ${left} attempt(s) remaining before 24-hour lock.</div>` : ""}
+        <div class="form-group"><label class="form-label">Owner Email</label><input id="owner-email-inp" type="email" class="form-input" placeholder="owner@novacoffee.com" autocomplete="email" /></div>
+        <div class="form-group"><label class="form-label">Password</label><input id="owner-pass-inp" type="password" class="form-input" placeholder="••••••••" autocomplete="current-password" /></div>
+        <button type="button" class="btn-accent full" id="btn-owner-login" onclick="verifyOwnerLogin()">Sign In &amp; Unlock</button>
       `);
     }
 
-    function verifyOwnerPin() {
-      const val = (document.getElementById("owner-pin-inp").value || "").trim();
-      if (val === String(CONFIG.ownerPin || "1234")) {
+    async function verifyOwnerLogin() {
+      const sec = getLoginSecurity();
+      if (sec.lockUntil && Date.now() < sec.lockUntil) {
+        promptOwnerUnlock();
+        return;
+      }
+      const email = (document.getElementById("owner-email-inp").value || "").trim();
+      const pass = (document.getElementById("owner-pass-inp").value || "").trim();
+      if (!email || !pass) { showToast("Enter email & password!"); return; }
+      const btn = document.getElementById("btn-owner-login");
+      if (btn) { btn.disabled = true; btn.textContent = "Signing in..."; }
+      try {
+        if (!fbAuth) throw new Error("Firebase Auth not loaded");
+        await fbAuth.signInWithEmailAndPassword(email, pass);
+        writeLS("nc_login_sec_v1", { attempts: 0, lockUntil: 0 });
         state.ownerUnlocked = true;
         document.getElementById("owner-toolbar").classList.add("show");
         closeAppModal();
         renderAll();
         showToast("✓ Owner Mode Unlocked!");
-      } else {
-        showToast("Incorrect PIN!");
+      } catch (err) {
+        sec.attempts = (sec.attempts || 0) + 1;
+        if (sec.attempts >= MAX_LOGIN_ATTEMPTS) {
+          sec.lockUntil = Date.now() + LOCKOUT_MS;
+          writeLS("nc_login_sec_v1", sec);
+          showToast("🚫 Locked for 24 hours!");
+          promptOwnerUnlock();
+          return;
+        }
+        writeLS("nc_login_sec_v1", sec);
+        if (btn) { btn.disabled = false; btn.textContent = "Sign In & Unlock"; }
+        const left = MAX_LOGIN_ATTEMPTS - sec.attempts;
+        showToast(`Wrong credentials! ${left} attempt(s) left.`);
+        promptOwnerUnlock();
       }
     }
 
-    function lockOwner() {
+    async function lockOwner() {
+      try { if (fbAuth) await fbAuth.signOut(); } catch (e) {}
       state.ownerUnlocked = false;
       document.getElementById("owner-toolbar").classList.remove("show");
       renderAll();
@@ -2424,6 +2584,7 @@
       };
       if (idx >= 0) BANNERS[idx] = obj; else BANNERS.push(obj);
       writeLS("nc_banners_v6", BANNERS);
+      fbSyncWrite("store/banners", BANNERS);
       renderCarousel();
       closeAppModal();
       showToast("Banner saved!");
@@ -2431,6 +2592,7 @@
     function deleteBanner(idx) {
       BANNERS.splice(idx, 1);
       writeLS("nc_banners_v6", BANNERS);
+      fbSyncWrite("store/banners", BANNERS);
       renderCarousel();
       showToast("Banner deleted");
     }
@@ -2457,6 +2619,7 @@
       const obj = { id: idx >= 0 ? CATEGORIES[idx].id : en.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + Date.now().toString().slice(-3), icon, name: { en, am } };
       if (idx >= 0) CATEGORIES[idx] = obj; else CATEGORIES.push(obj);
       writeLS("nc_cats_v6", CATEGORIES);
+      fbSyncWrite("store/categories", CATEGORIES);
       renderCategories();
       closeAppModal();
       showToast("Category saved!");
@@ -2464,6 +2627,7 @@
     function deleteCat(idx) {
       CATEGORIES.splice(idx, 1);
       writeLS("nc_cats_v6", CATEGORIES);
+      fbSyncWrite("store/categories", CATEGORIES);
       state.cat = "all";
       renderCategories();
       renderProducts();
@@ -2519,6 +2683,7 @@
       if (id) PRODUCTS = PRODUCTS.map(x => x.id === id ? obj : x);
       else PRODUCTS.unshift(obj);
       writeLS("nc_prods_v6", PRODUCTS);
+      fbSyncWrite("store/products", PRODUCTS);
       renderProducts();
       closeAppModal();
       showToast("Product saved!");
@@ -2526,6 +2691,7 @@
     function deleteProduct(id) {
       PRODUCTS = PRODUCTS.filter(x => x.id !== id);
       writeLS("nc_prods_v6", PRODUCTS);
+      fbSyncWrite("store/products", PRODUCTS);
       renderProducts();
       showToast("Product deleted");
     }
@@ -2585,8 +2751,11 @@
         </div>`).join(""));
     }
     function setOwnerOrderStatus(idx, st) {
-      state.orders[idx].status = st;
+      const o = state.orders[idx];
+      if (!o) return;
+      o.status = st;
       writeLS("nc_orders_v6", state.orders);
+      fbSyncWrite("orders/" + o.id + "/status", st);
       updateBadges();
       openOwnerOrdersModal();
       showToast("Order marked: " + st);
@@ -2622,10 +2791,17 @@
           <div class="form-group"><label class="form-label">Account Holder Name</label><input id="ea-acc" class="form-input" value="${esc(CONFIG.accountName)}" /></div>
           <div class="form-group"><label class="form-label">Telebirr / Phone</label><input id="ea-tb" class="form-input" value="${esc(CONFIG.telebirrNumber)}" /></div>
           <div class="form-group"><label class="form-label">CBE Account</label><input id="ea-cbe" class="form-input" value="${esc(CONFIG.cbeAccount)}" /></div>
-          <div class="form-group"><label class="form-label">Owner PIN</label><input id="ea-pin" class="form-input" value="${esc(CONFIG.ownerPin)}" /></div>
         </div>
 
-        <button type="button" class="btn-accent full" style="margin-bottom:10px;" onclick="saveEditAll()">💾 Save All Settings</button>
+        <button type="button" class="btn-accent full" style="margin-bottom:12px;" onclick="saveEditAll()">💾 Save All Settings</button>
+
+        <div class="white-card">
+          <strong style="font-size:13px;color:var(--accent-soft-text);">🔐 Change Owner Password</strong>
+          <p style="font-size:11.5px;color:var(--text-muted);margin:4px 0 10px;">Update your Firebase Owner login password directly from here.</p>
+          <div class="form-group"><label class="form-label">Current Password</label><input id="ea-cur-pw" type="password" class="form-input" placeholder="Enter current password" /></div>
+          <div class="form-group"><label class="form-label">New Password (min 6 chars)</label><input id="ea-new-pw" type="password" class="form-input" placeholder="Enter new password" /></div>
+          <button type="button" class="btn-outline full" id="btn-change-pw" onclick="changeOwnerPassword()">🔑 Update Password</button>
+        </div>
 
         <div class="white-card">
           <strong style="font-size:13px;color:var(--accent-soft-text);">📦 Import / Export Store Data (JSON)</strong>
@@ -2652,13 +2828,39 @@
       CONFIG.telebirrNumber = document.getElementById("ea-tb").value.trim();
       CONFIG.phone = CONFIG.telebirrNumber;
       CONFIG.cbeAccount = document.getElementById("ea-cbe").value.trim();
-      CONFIG.ownerPin = document.getElementById("ea-pin").value.trim() || "1234";
+      const pinEl = document.getElementById("ea-pin");
+      if (pinEl) CONFIG.ownerPin = pinEl.value.trim() || "1234";
 
       writeLS("nc_config_v6", CONFIG);
+      fbSyncWrite("store/config", CONFIG);
       applyBrandTheme();
       renderAll();
       closeAppModal();
       showToast("✓ All settings saved!");
+    }
+
+    async function changeOwnerPassword() {
+      const curPw = (document.getElementById("ea-cur-pw").value || "").trim();
+      const newPw = (document.getElementById("ea-new-pw").value || "").trim();
+      if (!curPw || !newPw) { showToast("Enter current & new password!"); return; }
+      if (newPw.length < 6) { showToast("New password must be at least 6 characters!"); return; }
+      const user = fbAuth && fbAuth.currentUser;
+      if (!user || !user.email) { showToast("Please sign in as Owner first!"); return; }
+
+      const btn = document.getElementById("btn-change-pw");
+      if (btn) { btn.disabled = true; btn.textContent = "Updating..."; }
+      try {
+        const cred = firebase.auth.EmailAuthProvider.credential(user.email, curPw);
+        await user.reauthenticateWithCredential(cred);
+        await user.updatePassword(newPw);
+        document.getElementById("ea-cur-pw").value = "";
+        document.getElementById("ea-new-pw").value = "";
+        showToast("✓ Password updated successfully!");
+      } catch (err) {
+        showToast("Error: " + (err.message || "Could not update password"));
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = "🔑 Update Password"; }
+      }
     }
 
     function exportStoreJson() {
@@ -2672,10 +2874,10 @@
       if (!raw) return;
       try {
         const parsed = JSON.parse(raw);
-        if (parsed.config) { CONFIG = Object.assign({}, DEFAULT_CONFIG, parsed.config); writeLS("nc_config_v6", CONFIG); }
-        if (Array.isArray(parsed.banners)) { BANNERS = parsed.banners; writeLS("nc_banners_v6", BANNERS); }
-        if (Array.isArray(parsed.categories)) { CATEGORIES = parsed.categories; writeLS("nc_cats_v6", CATEGORIES); }
-        if (Array.isArray(parsed.products)) { PRODUCTS = parsed.products; writeLS("nc_prods_v6", PRODUCTS); }
+        if (parsed.config) { CONFIG = Object.assign({}, DEFAULT_CONFIG, parsed.config); writeLS("nc_config_v6", CONFIG); fbSyncWrite("store/config", CONFIG); }
+        if (Array.isArray(parsed.banners)) { BANNERS = parsed.banners; writeLS("nc_banners_v6", BANNERS); fbSyncWrite("store/banners", BANNERS); }
+        if (Array.isArray(parsed.categories)) { CATEGORIES = parsed.categories; writeLS("nc_cats_v6", CATEGORIES); fbSyncWrite("store/categories", CATEGORIES); }
+        if (Array.isArray(parsed.products)) { PRODUCTS = parsed.products; writeLS("nc_prods_v6", PRODUCTS); fbSyncWrite("store/products", PRODUCTS); }
         applyBrandTheme();
         renderAll();
         closeAppModal();
@@ -2714,6 +2916,7 @@
 
     renderAll();
     startAutoShuffle();
+    initFirebaseListeners();
   </script>
 </body>
 </html>
