@@ -2762,7 +2762,15 @@
     }
 
     function openEditAllModal() {
-      openAppModal("🌐 Edit All (Master Settings)", `
+      openAppModal("🌐 Edit All (Master Settings • v8)", `
+        <div class="white-card">
+          <strong style="font-size:13px;color:var(--accent-soft-text);">🔐 Change Owner Password</strong>
+          <p style="font-size:11.5px;color:var(--text-muted);margin:4px 0 10px;">Update your Firebase Owner login password directly from here.</p>
+          <div class="form-group"><label class="form-label">Current Password</label><input id="ea-cur-pw" type="password" class="form-input" placeholder="Enter current password" /></div>
+          <div class="form-group"><label class="form-label">New Password (min 6 chars)</label><input id="ea-new-pw" type="password" class="form-input" placeholder="Enter new password" /></div>
+          <button type="button" class="btn-outline full" id="btn-change-pw" onclick="changeOwnerPassword()">🔑 Update Password</button>
+        </div>
+
         <div class="white-card">
           <strong style="font-size:13px;color:var(--accent-soft-text);">🎨 Brand &amp; Theme Color</strong>
           <div class="form-group" style="margin-top:8px;"><label class="form-label">Cafe Name (EN)</label><input id="ea-nen" class="form-input" value="${esc(CONFIG.storeName.en)}" /></div>
@@ -2794,14 +2802,6 @@
         </div>
 
         <button type="button" class="btn-accent full" style="margin-bottom:12px;" onclick="saveEditAll()">💾 Save All Settings</button>
-
-        <div class="white-card">
-          <strong style="font-size:13px;color:var(--accent-soft-text);">🔐 Change Owner Password</strong>
-          <p style="font-size:11.5px;color:var(--text-muted);margin:4px 0 10px;">Update your Firebase Owner login password directly from here.</p>
-          <div class="form-group"><label class="form-label">Current Password</label><input id="ea-cur-pw" type="password" class="form-input" placeholder="Enter current password" /></div>
-          <div class="form-group"><label class="form-label">New Password (min 6 chars)</label><input id="ea-new-pw" type="password" class="form-input" placeholder="Enter new password" /></div>
-          <button type="button" class="btn-outline full" id="btn-change-pw" onclick="changeOwnerPassword()">🔑 Update Password</button>
-        </div>
 
         <div class="white-card">
           <strong style="font-size:13px;color:var(--accent-soft-text);">📦 Import / Export Store Data (JSON)</strong>
